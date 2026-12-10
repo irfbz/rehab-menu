@@ -396,6 +396,21 @@ img.broken{display:none}
 .p-note .web{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.5mm;padding:2mm 3mm;border-left:1px solid #0B0D0C;font-family:var(--disp);font-weight:700;font-size:2.8mm;letter-spacing:.1em}
 .p-note .web svg{width:20mm;height:20mm}
 
+.acct{display:inline-flex;align-items:center;gap:8px;min-height:34px;padding:0 12px;border:1px solid var(--line2);border-radius:999px;background:transparent;color:var(--fg2);font-size:13px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis}
+.acct.on{color:var(--fg);border-color:var(--mute2)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ac);flex-shrink:0}
+.dot.wait{background:var(--mute)}
+.dot.err{background:var(--warn)}
+.teambar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:10px 14px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:13px}
+.teambar .lbl{color:var(--ac)}
+.teambar .mute{font-size:12px;flex-basis:100%}
+.teambar .btn{margin-left:auto}
+.notice.ac{border-color:var(--ac);flex-wrap:wrap}
+.tag.priv{border-color:var(--mute2);color:var(--mute)}
+.tag.own{border-color:var(--ac);color:var(--ac)}
+fieldset.ro{border:0;margin:0;padding:0;min-width:0;display:flex;flex-direction:column;gap:14px}
+.ro-note{padding:10px 12px;border:1px solid var(--line2);border-radius:8px;background:var(--card);font-size:13px;color:var(--fg2);line-height:1.7}
+.vis-sel{min-height:34px;font-size:12px;padding:0 6px}
 #print-root{display:none}
 @media print{
   @page{size:A4 portrait;margin:0}
@@ -533,7 +548,7 @@ function defaultStore() {
   return {
     v: 1, exercises, templates,
     headers: [{ id: 'h1', label: '標準', org: '[所属名]', logo: '' }],
-    plans: [],
+    plans: [], photos: {},
     settings: { accent: 'yellow', staff: '', viewerBase: '', webInitials: false, headerId: 'h1', seedNotice: true }
   };
 }
@@ -549,7 +564,7 @@ function loadStore() {
         const d = defaultStore();
         s.exercises = s.exercises || d.exercises; s.templates = s.templates || d.templates;
         s.headers = (s.headers && s.headers.length) ? s.headers : d.headers;
-        s.plans = s.plans || []; s.settings = Object.assign(d.settings, s.settings || {});
+        s.plans = s.plans || []; s.photos = s.photos || {}; s.settings = Object.assign(d.settings, s.settings || {});
         return s;
       }
     }
@@ -560,7 +575,9 @@ let S = loadStore();
 (function migrate() {
   const seed = Object.fromEntries(SEED_EX.map(r => [r[0], r]));
   const fix = (it, id) => { if (!it || it.loadType !== 'RPE') return; const r = seed[id]; if (r && r[7] !== 'RPE') { it.loadType = r[7]; it.load = r[8]; } else { it.loadType = '自由'; it.load = it.load ? `RPE ${it.load}` : ''; } };
-  S.exercises.forEach(e => fix(e, e.id));
+  S.photos = S.photos || {};
+  S.exercises.forEach(e => { fix(e, e.id); if (e.photo) { S.photos[e.id] = e.photo; delete e.photo; } });
+  S.templates.forEach(t => { if (t.owner && !t.ownerName && !/^[A-Za-z0-9]{20,}$/.test(t.owner)) { t.ownerName = t.owner; t.owner = ''; } });
   S.templates.forEach(t => t.items.forEach(i => fix(i, i.exId)));
   S.plans.forEach(p => { if (p.type === 'single') p.type = 'fixed'; (p.items || []).forEach(i => fix(i, i.exId)); (p.blocks || []).forEach(b => b.items.forEach(i => fix(i, i.exId))); });
 })();
@@ -577,6 +594,254 @@ const exById = id => S.exercises.find(e => e.id === id);
 const tplById = id => S.templates.find(t => t.id === id);
 const planById = id => S.plans.find(p => p.id === id);
 const hdrById = id => S.headers.find(h => h.id === id) || S.headers[0];
+
+/* ================= cloud (Firebase) ================= */
+const FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyCi34YxPRibdEZS53ZLEJZXWcoW_S-sXa4',
+  authDomain: 'rehab-menu.firebaseapp.com',
+  projectId: 'rehab-menu',
+  storageBucket: 'rehab-menu.firebasestorage.app',
+  messagingSenderId: '838572493819',
+  appId: '1:838572493819:web:6a66dcb7882149ca6d995e'
+};
+const FB_BASE = 'https://www.gstatic.com/firebasejs/10.14.1/';
+const CLOUD_OK = !IS_LOCAL && !IN_FRAME;
+const BACKUP_KEY = 'rehab-menu-tool.local-backup';
+const MEMBER_KEY = 'rehab-menu-tool.member';
+const C = { state: CLOUD_OK ? 'loading' : 'off', api: null, user: null, member: null, isAdmin: false, members: [], mine: [], team: [], gotEx: false, gotMine: false, gotTeam: false, unwatch: null, dirty: new Map(), pendingRender: false, dragging: false, userTimer: null, nameTimer: null, migrateOffer: null };
+const cloudOn = () => C.state === 'in';
+const isPermErr = e => !!e && (e.code === 'permission-denied' || /permission/i.test(e.code || ''));
+const myName = () => { if (!C.user) return S.settings.staff || ''; const m = C.members.find(x => x.email === C.user.email); return (m && m.name) || (C.member && C.member.name) || C.user.name || C.user.email.split('@')[0]; };
+const canEditEx = ex => !cloudOn() || C.isAdmin || (ex && ex.owner === C.user.uid);
+const canEditTpl = t => !cloudOn() || (t && t.owner === C.user.uid);
+const canDelTpl = t => canEditTpl(t) || (cloudOn() && C.isAdmin);
+function ownerLabel(o) {
+  if (!o) return '';
+  if (cloudOn()) {
+    if (o.owner && o.owner === C.user.uid) return '自分';
+    const m = C.members.find(x => x.email === o.ownerEmail);
+    if (m && m.name) return m.name;
+  }
+  return o.ownerName || '';
+}
+function stamp(o, isNew) {
+  if (cloudOn()) {
+    if (isNew || !o.owner) { o.owner = C.user.uid; o.ownerEmail = C.user.email; }
+    o.ownerName = myName();
+  } else { o.ownerName = o.ownerName || S.settings.staff || ''; o.owner = o.owner || ''; }
+  if (isNew) { o.created = Date.now(); o.sort = o.sort || Date.now(); }
+  return o;
+}
+const plain = o => JSON.parse(JSON.stringify(o));
+function cleanEx(e) { const o = plain(e); delete o.photo; o.updated = Date.now(); return o; }
+function cleanTpl(t) { const o = plain(t); o.visibility = o.visibility === 'private' ? 'private' : 'team'; o.updated = Date.now(); return o; }
+function cloudErr(e, what) {
+  console.warn('cloud', what, e);
+  toast(isPermErr(e) ? `${what}：権限がないため保存できませんでした` : `${what}：クラウドに保存できませんでした。通信を確認してください`);
+}
+function syncTpl(t, delay = 600) {
+  if (!cloudOn() || !t || !canEditTpl(t)) return;
+  clearTimeout(C.dirty.get(t.id));
+  C.dirty.set(t.id, setTimeout(() => {
+    C.api.put('templates', t.id, cleanTpl(t)).then(() => C.dirty.delete(t.id)).catch(e => { C.dirty.delete(t.id); cloudErr(e, 'テンプレート'); });
+  }, delay));
+}
+function syncEx(ex) {
+  if (!cloudOn() || !ex || !canEditEx(ex)) return Promise.resolve();
+  C.dirty.set(ex.id, 0);
+  return C.api.put('exercises', ex.id, cleanEx(ex)).then(() => C.dirty.delete(ex.id)).catch(e => { C.dirty.delete(ex.id); cloudErr(e, '種目'); });
+}
+function cloudDel(col, id) { if (!cloudOn()) return; C.dirty.delete(id); C.api.del(col, id).catch(e => cloudErr(e, '削除')); }
+function syncUser() {
+  if (!cloudOn()) return;
+  clearTimeout(C.userTimer);
+  C.userTimer = setTimeout(() => {
+    C.api.put('users', C.user.uid, plain({ headers: S.headers, headerId: S.settings.headerId, accent: S.settings.accent, updated: Date.now() })).catch(e => cloudErr(e, '所属ヘッダー'));
+  }, 700);
+}
+function syncMyName(name) {
+  if (!cloudOn()) return;
+  clearTimeout(C.nameTimer);
+  C.nameTimer = setTimeout(() => { C.api.setMember(C.user.email, { name: name.trim() || C.user.email.split('@')[0] }).catch(e => cloudErr(e, '名前')); }, 700);
+}
+function scheduleRender() {
+  const a = document.activeElement;
+  const typing = a && a.closest && a.closest('#app') && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && !a.dataset.in;
+  if (typing || $('#modal-root').innerHTML || C.dragging || V) { C.pendingRender = true; return; }
+  C.pendingRender = false; U.keepScroll = true; render();
+}
+document.addEventListener('focusout', () => setTimeout(() => { if (C.pendingRender) scheduleRender(); }, 60));
+const bySort = (a, b) => ((a.sort || a.created || 0) - (b.sort || b.created || 0)) || String(a.name).localeCompare(String(b.name), 'ja');
+function mergeLocalDirty(list, localArr) {
+  const out = list.map(x => C.dirty.has(x.id) ? (localArr.find(l => l.id === x.id) || x) : x);
+  C.dirty.forEach((_, id) => { if (!out.some(x => x.id === id)) { const l = localArr.find(x => x.id === id); if (l) out.push(l); } });
+  return out;
+}
+function applyTemplates() {
+  const map = new Map();
+  C.team.forEach(t => map.set(t.id, t)); C.mine.forEach(t => map.set(t.id, t));
+  S.templates = mergeLocalDirty([...map.values()], S.templates).sort(bySort);
+}
+const HANDLERS = {
+  exercises(list) { C.gotEx = true; S.exercises = mergeLocalDirty(list, S.exercises).sort(bySort); afterCloudData(); },
+  teamTemplates(list) { C.gotTeam = true; C.team = list; applyTemplates(); afterCloudData(); },
+  myTemplates(list) { C.gotMine = true; C.mine = list; applyTemplates(); afterCloudData(); },
+  members(list) { C.members = list.sort((a, b) => (a.added || 0) - (b.added || 0)); const m = list.find(x => x.email === C.user.email); if (m) { C.member = m; C.isAdmin = m.role === 'admin'; } afterCloudData(); },
+  user(doc) {
+    if (!doc) { syncUser(); return; }
+    if (Array.isArray(doc.headers) && doc.headers.length) S.headers = doc.headers;
+    if (doc.headerId && S.headers.some(h => h.id === doc.headerId)) S.settings.headerId = doc.headerId;
+    if (ACCENTS[doc.accent]) S.settings.accent = doc.accent;
+    afterCloudData();
+  },
+  error(e) { console.warn('cloud watch', e); if (isPermErr(e)) { toast('メンバー登録が外されたため、クラウドから切断しました'); C.api.signOut(); } }
+};
+function afterCloudData() {
+  saveNow();
+  if (C.gotEx && C.gotMine && C.gotTeam && C.migrateOffer === null) computeMigrateOffer();
+  scheduleRender();
+}
+function readBackup() { try { return JSON.parse(localStorage.getItem(BACKUP_KEY) || 'null'); } catch (e) { return null; } }
+function backupLocal() {
+  if (readBackup()) return;
+  try { localStorage.setItem(BACKUP_KEY, JSON.stringify({ at: Date.now(), exercises: S.exercises, templates: S.templates, headers: S.headers, done: false })); } catch (e) {}
+}
+function restoreLocal() {
+  const b = readBackup();
+  if (b) { S.exercises = b.exercises || S.exercises; S.templates = b.templates || S.templates; }
+  saveNow();
+}
+function computeMigrateOffer() {
+  const b = readBackup();
+  if (!b || b.done) { C.migrateOffer = false; return; }
+  const exIds = new Set(S.exercises.map(e => e.id)), tIds = new Set(S.templates.map(t => t.id));
+  const ex = (b.exercises || []).filter(e => !exIds.has(e.id));
+  const tp = (b.templates || []).filter(t => !tIds.has(t.id) && (t.items || []).length);
+  C.migrateOffer = (ex.length || tp.length) ? { ex, tp } : false;
+  if (!C.migrateOffer) markBackupDone();
+}
+function markBackupDone() { const b = readBackup(); if (b) { b.done = true; try { localStorage.setItem(BACKUP_KEY, JSON.stringify(b)); } catch (e) {} } }
+async function runMigration() {
+  const o = C.migrateOffer; if (!o) return;
+  toast('クラウドに移しています…');
+  const base = Date.now();
+  const jobs = [];
+  o.ex.forEach((e, i) => { const x = stamp(Object.assign(plain(e), { sort: base + i }), true); x.owner = C.user.uid; x.ownerEmail = C.user.email; if (e.photo) { S.photos[x.id] = e.photo; } jobs.push(C.api.put('exercises', x.id, cleanEx(x))); });
+  o.tp.forEach((t, i) => { const x = stamp(Object.assign(plain(t), { sort: base + 1000 + i, visibility: 'team' }), true); x.owner = C.user.uid; x.ownerEmail = C.user.email; jobs.push(C.api.put('templates', x.id, cleanTpl(x))); });
+  const res = await Promise.allSettled(jobs);
+  const ng = res.filter(r => r.status === 'rejected').length;
+  markBackupDone(); C.migrateOffer = false; saveNow(); scheduleRender();
+  toast(ng ? `${res.length - ng}件を移しました（${ng}件は他の人のデータと重なるため移しませんでした）` : `${res.length}件をクラウドに移しました`);
+}
+
+async function realApi() {
+  const [AppM, AuthM, F] = await Promise.all([import(FB_BASE + 'firebase-app.js'), import(FB_BASE + 'firebase-auth.js'), import(FB_BASE + 'firebase-firestore.js')]);
+  const app = AppM.initializeApp(FIREBASE_CONFIG);
+  const auth = AuthM.getAuth(app);
+  let db;
+  try { db = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) }); }
+  catch (e) { db = F.getFirestore(app); }
+  const col = n => F.collection(db, n), dref = (n, id) => F.doc(db, n, id), rows = s => s.docs.map(d => d.data());
+  return {
+    onAuth(cb) {
+      AuthM.getRedirectResult(auth).catch(e => console.warn('redirect', e));
+      return AuthM.onAuthStateChanged(auth, u => cb(u ? { uid: u.uid, email: String(u.email || '').toLowerCase(), name: u.displayName || '' } : null));
+    },
+    async signIn() {
+      const p = new AuthM.GoogleAuthProvider(); p.setCustomParameters({ prompt: 'select_account' });
+      try { await AuthM.signInWithPopup(auth, p); }
+      catch (e) {
+        if (e && (e.code === 'auth/popup-blocked' || e.code === 'auth/operation-not-supported-in-this-environment')) await AuthM.signInWithRedirect(auth, p);
+        else throw e;
+      }
+    },
+    signOut() { return AuthM.signOut(auth); },
+    async getMember(email) { const s = await F.getDoc(dref('members', email)); return s.exists() ? s.data() : null; },
+    setMember(email, data) { return F.setDoc(dref('members', email), data, { merge: true }); },
+    deleteMember(email) { return F.deleteDoc(dref('members', email)); },
+    watch(uid, h) {
+      const err = e => h.error(e), offs = [];
+      offs.push(F.onSnapshot(col('exercises'), s => h.exercises(rows(s)), err));
+      offs.push(F.onSnapshot(F.query(col('templates'), F.where('visibility', '==', 'team')), s => h.teamTemplates(rows(s)), err));
+      offs.push(F.onSnapshot(F.query(col('templates'), F.where('owner', '==', uid)), s => h.myTemplates(rows(s)), err));
+      offs.push(F.onSnapshot(col('members'), s => h.members(s.docs.map(d => Object.assign({}, d.data(), { email: d.id }))), err));
+      offs.push(F.onSnapshot(dref('users', uid), s => h.user(s.exists() ? s.data() : null), err));
+      return () => offs.forEach(f => f());
+    },
+    put(c, id, data) { return F.setDoc(dref(c, id), data); },
+    del(c, id) { return F.deleteDoc(dref(c, id)); }
+  };
+}
+async function initCloud() {
+  if (!CLOUD_OK) return;
+  try { C.api = window.__RM_TEST_API ? await window.__RM_TEST_API() : await realApi(); }
+  catch (e) { console.warn('cloud load', e); C.state = 'error'; scheduleRender(); return; }
+  C.api.onAuth(u => { onAuthChange(u).catch(e => { console.warn(e); C.state = 'error'; scheduleRender(); }); });
+}
+function readMemberCache() { try { return JSON.parse(localStorage.getItem(MEMBER_KEY) || 'null'); } catch (e) { return null; } }
+async function onAuthChange(u) {
+  if (C.unwatch) { C.unwatch(); C.unwatch = null; }
+  if (!u) {
+    const was = C.state === 'in';
+    Object.assign(C, { user: null, member: null, isAdmin: false, members: [], mine: [], team: [], state: 'out' });
+    if (was) { restoreLocal(); toast('ログアウトしました'); }
+    scheduleRender(); return;
+  }
+  C.user = u; C.state = 'checking'; scheduleRender();
+  let m = null, netErr = false;
+  try { m = await C.api.getMember(u.email); } catch (e) { if (!isPermErr(e)) netErr = true; }
+  if (!m && !netErr) {
+    const first = { name: u.name || u.email.split('@')[0], role: 'admin', added: Date.now() };
+    try { await C.api.setMember(u.email, first); m = first; } catch (e) { /* not admin */ }
+  }
+  if (!m && netErr) { const c = readMemberCache(); if (c && c.email === u.email) m = c; }
+  if (!m) {
+    C.state = 'denied';
+    openModal(`<h3>NOT REGISTERED<small>まだメンバー登録されていません</small></h3>
+      <p style="margin:0;line-height:1.8">${esc(u.email)} は、このツールのメンバーに登録されていません。管理者に、このメールアドレスの登録を頼んでください。</p>
+      <div class="modal-acts"><button class="btn pri" data-act="modal-close">閉じる</button></div>`);
+    await C.api.signOut(); return;
+  }
+  try { localStorage.setItem(MEMBER_KEY, JSON.stringify(Object.assign({}, m, { email: u.email }))); } catch (e) {}
+  C.member = m; C.isAdmin = m.role === 'admin';
+  backupLocal();
+  Object.assign(C, { state: 'in', gotEx: false, gotMine: false, gotTeam: false, mine: [], team: [], migrateOffer: null });
+  C.unwatch = C.api.watch(u.uid, HANDLERS);
+  scheduleRender();
+  toast(`${myName()} としてログインしました`);
+}
+function accountHTML() {
+  switch (C.state) {
+    case 'off': return '';
+    case 'loading': case 'checking': return '<span class="acct"><i class="dot wait"></i>接続中…</span>';
+    case 'error': return '<span class="acct" title="クラウドに接続できません"><i class="dot err"></i>オフライン</span>';
+    case 'in': return `<button class="acct on" data-act="account"><i class="dot"></i>${esc(myName())}</button>`;
+    default: return '<button class="btn sm strong" data-act="login">ログイン</button>';
+  }
+}
+function teamNoticeHTML() {
+  if (C.state === 'off') return '';
+  if (C.state === 'in') {
+    const mig = C.migrateOffer;
+    return `${mig ? `<div class="notice ac"><span>この端末にだけある <b>種目${mig.ex.length}件・テンプレート${mig.tp.length}件</b> があります。クラウドに移すとチームで使えます（テンプレートは「チーム公開」で移します）。</span><span class="toolrow" style="flex-shrink:0"><button class="btn sm pri" data-act="migrate">クラウドに移す</button><button class="btn sm" data-act="migrate-skip">移さない</button></span></div>` : ''}
+      <div class="teambar"><span class="lbl">TEAM</span><span>チーム共有オン · メンバー${C.members.length}人${C.isAdmin ? ' · 管理者' : ''}</span><span class="mute">テンプレートと種目はクラウドに、プランはこの端末だけに保存されます</span></div>`;
+  }
+  if (C.state === 'out' || C.state === 'denied') return `<div class="teambar"><span class="lbl">TEAM</span><span>Googleでログインすると、テンプレートと種目をチームで共有できます</span><button class="btn sm strong" data-act="login">ログイン</button></div>`;
+  return '';
+}
+function membersCardHTML() {
+  if (!cloudOn() || !C.isAdmin) return '';
+  return `<section class="card"><h2>MEMBERS<small>ログインできる人（管理者だけが編集できます）</small></h2>
+    <div class="plist">${C.members.map(m => `
+      <div class="prow" style="grid-template-columns:minmax(0,1fr) auto" data-email="${esc(m.email)}">
+        <div style="min-width:0"><div class="ttl">${esc(m.name || '')}${m.email === C.user.email ? '（自分）' : ''}</div><div class="meta">${esc(m.email)} · ${m.role === 'admin' ? '管理者' : 'スタッフ'}</div></div>
+        <div class="acts">${m.email === C.user.email ? '' : `<button class="btn sm" data-act="mem-role">${m.role === 'admin' ? 'スタッフにする' : '管理者にする'}</button><button class="btn sm danger" data-act="mem-del">外す</button>`}</div>
+      </div>`).join('')}</div>
+    <div class="grid2"><label class="flab"><span>GOOGLEのメールアドレス</span><input class="field" id="mem-email" type="email" inputmode="email" placeholder="example@gmail.com"></label><label class="flab"><span>名前（表示用）</span><input class="field" id="mem-name" placeholder="例 佐藤"></label></div>
+    <div class="toolrow"><button class="btn strong" data-act="mem-add">メンバーを追加</button><span class="help">追加した人は、そのGoogleアカウントでログインできるようになります。</span></div>
+  </section>`;
+}
+
 
 /* ================= plan model ================= */
 function newPlan(type) {
@@ -606,14 +871,14 @@ function targetItems() {
   if (p.type === 'weekly') { U.block = Math.min(U.block, p.blocks.length - 1); return p.blocks[U.block].items; }
   return p.items;
 }
-function touchTarget() { if (U.view === 'tpl-edit') save(); else touch(curPlan()); }
+function touchTarget() { if (U.view === 'tpl-edit') { save(); syncTpl(curTpl()); } else touch(curPlan()); }
 
 /* ================= formatting ================= */
 function ytId(url) { const m = String(url || '').match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|live\/))([\w-]{11})/); return m ? m[1] : null; }
 function parseStart(v) { v = String(v || '').trim(); if (!v) return 0; if (/^\d+$/.test(v)) return +v; const m = v.match(/^(\d+):(\d{1,2})$/); return m ? (+m[1]) * 60 + (+m[2]) : 0; }
 function fmtStart(sec) { sec = +sec || 0; return sec ? `${Math.floor(sec / 60)}:${pad(sec % 60)}` : ''; }
 function videoLink(it) { const u = String(it.video || '').trim(); if (!u) return ''; const id = ytId(u); const st = +it.start || 0; if (id) return `https://www.youtube.com/watch?v=${id}${st ? `&t=${st}s` : ''}`; return /^https?:\/\//.test(u) ? u : ''; }
-function thumbFor(it, allowPhoto = true) { if (allowPhoto && it.exId) { const ex = exById(it.exId); if (ex && ex.photo) return ex.photo; } const id = ytId(it.video); return id ? `https://img.youtube.com/vi/${id}/mqdefault.jpg` : ''; }
+function thumbFor(it, allowPhoto = true) { if (allowPhoto && it.exId && S.photos && S.photos[it.exId]) return S.photos[it.exId]; const id = ytId(it.video); return id ? `https://img.youtube.com/vi/${id}/mqdefault.jpg` : ''; }
 function loadText(it) {
   const v = String(it.load || '').trim();
   switch (it.loadType) {
@@ -696,7 +961,7 @@ function openModal(html, handlers = {}) {
   const f = $('#modal-root [autofocus]') || $('#modal-root .modal input, #modal-root .modal textarea');
   if (f && window.matchMedia('(min-width: 700px)').matches) f.focus();
 }
-function closeModal() { $('#modal-root').innerHTML = ''; modalHandlers = {}; }
+function closeModal() { $('#modal-root').innerHTML = ''; modalHandlers = {}; if (C.pendingRender) setTimeout(scheduleRender, 0); }
 function confirmBox(msg, okLabel, onOk) {
   openModal(`<h3>CONFIRM<small>確認</small></h3><p style="margin:0">${esc(msg)}</p><div class="modal-acts"><button class="btn" data-act="modal-close">キャンセル</button><button class="btn pri" data-act="modal-ok">${esc(okLabel)}</button></div>`, { ok: () => { closeModal(); onOk(); } });
 }
@@ -771,8 +1036,9 @@ function viewHome() {
       </div>
     </div>`).join('');
   return `
-  <header class="topbar gut">${brandHTML()}<span class="spacer"></span>${swatchesHTML()}<button class="btn sm" data-act="nav" data-v="settings">設定</button></header>
+  <header class="topbar gut">${brandHTML()}<span class="spacer"></span>${swatchesHTML()}${accountHTML()}<button class="btn sm" data-act="nav" data-v="settings">設定</button></header>
   <main class="home gut">
+    ${teamNoticeHTML()}
     ${S.settings.seedNotice ? `<div class="notice"><span>初期の種目とテンプレートはたたき台です。臨床的な内容は「種目ライブラリ」「テンプレート」で確認・調整してください。</span><button class="iconbtn plain" data-act="hide-notice" aria-label="閉じる">${IC.x}</button></div>` : ''}
     <section>
       <div class="sec-head"><h2 class="disp"><small>新しいプランを作る</small>NEW PLAN</h2></div>
@@ -807,8 +1073,8 @@ function libHTML() {
       <div class="lib-list" id="libList">${tpls.map(t => `
         <div class="lrow tpl" data-tpl="${t.id}">
           <span class="grip">${IC.grip}</span>
-          <div class="lm"><b>${esc(t.name)}</b><span>${t.items.length} EXERCISES ${t.owner ? `<span class="owner">· ${esc(t.owner)}</span>` : ''}</span></div>
-          ${U.view === 'edit' ? `<button class="iconbtn plain" data-act="lib-tpl-edit" data-id="${t.id}" aria-label="${esc(t.name)}を編集">${IC.edit}</button>` : ''}<button class="iconbtn" data-act="add-tpl" data-id="${t.id}" aria-label="${esc(t.name)}をまとめて追加">+</button>
+          <div class="lm"><b>${esc(t.name)}</b><span>${t.items.length} EXERCISES ${ownerLabel(t) ? `<span class="owner">· ${esc(ownerLabel(t))}</span>` : ''}${cloudOn() && t.visibility === 'private' ? ' <span class="owner">· 非公開</span>' : ''}</span></div>
+          ${U.view === 'edit' && canEditTpl(t) ? `<button class="iconbtn plain" data-act="lib-tpl-edit" data-id="${t.id}" aria-label="${esc(t.name)}を編集">${IC.edit}</button>` : ''}<button class="iconbtn" data-act="add-tpl" data-id="${t.id}" aria-label="${esc(t.name)}をまとめて追加">+</button>
         </div>`).join('') || '<div class="empty">該当するテンプレートがありません</div>'}</div>`;
   } else {
     const ex = S.exercises.filter(e => (U.libCat === 'all' || e.cat === U.libCat) && (!q || e.name.toLowerCase().includes(q) || (e.tags || '').toLowerCase().includes(q)));
@@ -909,7 +1175,7 @@ function viewEditor() {
 }
 
 function viewTplEditor() {
-  const t = curTpl(); if (!t) { U.view = 'templates'; return viewTemplates(); }
+  const t = curTpl(); if (!t || !canEditTpl(t)) { U.view = 'templates'; return viewTemplates(); }
   return `
   <div class="ed">
     <header class="topbar gut ed-top">
@@ -917,6 +1183,7 @@ function viewTplEditor() {
       <div class="ed-fields">
         <label class="inline-lab">NAME<input class="field" style="width:220px" data-tf="name" value="${esc(t.name)}" aria-label="テンプレート名"></label>
         <label class="inline-lab">GROUP<select class="field" data-tf="group">${Object.entries(TPL_GROUPS).map(([k, l]) => `<option value="${k}" ${t.group === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        ${cloudOn() ? `<label class="inline-lab">SHARE<select class="field" data-tf="visibility"><option value="team" ${t.visibility !== 'private' ? 'selected' : ''}>チーム公開</option><option value="private" ${t.visibility === 'private' ? 'selected' : ''}>自分だけ</option></select></label>` : ''}
       </div>
       <div class="ed-actions"><button class="btn pri" data-act="tpl-done">${U.tplReturn ? '完了してプランに戻る' : '完了'}</button></div>
     </header>
@@ -1065,23 +1332,27 @@ function viewLibrary() {
   const q = U.exQ.trim().toLowerCase();
   const ex = S.exercises.filter(e => (U.exCat === 'all' || e.cat === U.exCat) && (!q || e.name.toLowerCase().includes(q) || (e.tags || '').toLowerCase().includes(q)));
   return `
-  <header class="topbar gut"><button class="back" data-act="home">‹ HOME</button><span class="spacer"></span><button class="btn pri" data-act="ex-new">+ 種目を追加</button></header>
+  <header class="topbar gut"><button class="back" data-act="home">‹ HOME</button><span class="spacer"></span>${accountHTML()}<button class="btn pri" data-act="ex-new">+ 種目を追加</button></header>
   <main class="page gut">
     <h1 class="disp"><small>種目ライブラリ · ${S.exercises.length}種目</small>EXERCISES</h1>
     <div class="toolrow"><label class="search"><span class="sr">検索</span><input class="field" id="ex-q" data-in="exQ" placeholder="種目名・部位で検索" value="${esc(U.exQ)}">${IC.search}</label>
       <div class="lib-chips">${[['all', 'すべて'], ...Object.entries(CATS)].map(([k, l]) => `<button class="chip ${U.exCat === k ? 'on' : ''}" data-act="ex-cat" data-k="${k}">${l}</button>`).join('')}</div></div>
     <div class="plist">${ex.map(e => { const th = thumbFor({ exId: e.id, video: e.video }); return `
       <div class="exrow"><div class="lt">${th ? `<img src="${esc(th)}" alt="">` : 'PHOTO'}</div>
-        <div style="min-width:0"><b>${esc(e.name)}</b><div class="meta"><span class="tag">${CATS[e.cat] || ''}</span>${e.tags ? `<span class="tag">${esc(e.tags)}</span>` : ''}<span class="num">${esc(shortSummary(e))} · ${esc(loadText(e))}${e.side ? ' · 左右' : ''}</span>${e.video ? ' · 動画あり' : ''}${e.photo ? ' · 写真あり' : ''}</div></div>
-        <button class="btn sm" data-act="ex-edit" data-id="${e.id}">編集</button></div>`; }).join('') || '<div class="empty">該当する種目がありません</div>'}</div>
+        <div style="min-width:0"><b>${esc(e.name)}</b><div class="meta"><span class="tag">${CATS[e.cat] || ''}</span>${cloudOn() && ownerLabel(e) ? `<span class="tag ${e.owner === C.user.uid ? 'own' : ''}">${esc(ownerLabel(e))}</span>` : ''}${e.tags ? `<span class="tag">${esc(e.tags)}</span>` : ''}<span class="num">${esc(shortSummary(e))} · ${esc(loadText(e))}${e.side ? ' · 左右' : ''}</span>${e.video ? ' · 動画あり' : ''}${e.photo ? ' · 写真あり' : ''}</div></div>
+        <button class="btn sm" data-act="ex-edit" data-id="${e.id}">${canEditEx(e) ? '編集' : '見る'}</button></div>`; }).join('') || '<div class="empty">該当する種目がありません</div>'}</div>
   </main>`;
 }
 let exDraft = null;
 function openExModal(ex) {
   exDraft = ex ? clone(ex) : { id: '', name: '', cat: 'strength', tags: '', reps: '10', unit: '回', sets: '3', loadType: '自重', load: '', side: false, point: '', video: '', start: 0, photo: '' };
+  if (ex) exDraft.photo = (S.photos || {})[ex.id] || '';
   const d = exDraft;
+  const ro = !!ex && !canEditEx(ex);
   openModal(`
-    <h3>${ex ? 'EDIT' : 'NEW'}<small>${ex ? '種目を編集' : '種目を追加'}</small></h3>
+    <h3>${ro ? 'VIEW' : ex ? 'EDIT' : 'NEW'}<small>${ro ? '種目を見る' : ex ? '種目を編集' : '種目を追加'}${cloudOn() && ex && ownerLabel(ex) ? ` · 作成：${esc(ownerLabel(ex))}` : ''}</small></h3>
+    ${ro ? `<div class="ro-note">この種目は、作成者（${esc(ownerLabel(ex) || '他のスタッフ')}）と管理者だけが編集できます。直したいときは「コピーして自分用に」を使ってください。</div>` : ''}
+    <fieldset class="ro" ${ro ? 'disabled' : ''}>
     <label class="flab"><span>NAME 種目名</span><input class="field" id="ex-name" value="${esc(d.name)}" autofocus></label>
     <div class="row"><label class="flab"><span>CATEGORY 分類</span><select class="field" id="ex-cat">${Object.entries(CATS).map(([k, l]) => `<option value="${k}" ${d.cat === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       <label class="flab"><span>TAGS 部位</span><input class="field" id="ex-tags" value="${esc(d.tags)}" placeholder="例 足関節"></label></div>
@@ -1094,11 +1365,12 @@ function openExModal(ex) {
     <label class="flab"><span>POINT ポイント・注意点</span><textarea class="field" id="ex-point" rows="2">${esc(d.point)}</textarea></label>
     <div class="row"><label class="flab" style="flex:3 1 220px"><span>VIDEO 動画URL（YouTubeなど）</span><input class="field" id="ex-video" value="${esc(d.video)}" placeholder="https://youtu.be/..." inputmode="url"></label>
       <label class="flab"><span>START 再生開始</span><input class="field" id="ex-start" value="${esc(fmtStart(d.start))}" placeholder="1:20"></label></div>
-    <div class="flab"><span>PHOTO 自前の写真・イラスト（印刷とこの端末で表示）</span>
+    <div class="flab"><span>PHOTO 自前の写真・イラスト（この端末だけに保存・印刷に表示）</span>
       <div class="toolrow"><div class="lt" id="ex-photo-prev" style="width:96px;height:54px;border-radius:6px;background:#2A302D;overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--dim)">${d.photo ? `<img src="${d.photo}" alt="" style="width:100%;height:100%;object-fit:cover">` : 'なし'}</div>
         <label class="btn sm">写真を選ぶ<input type="file" accept="image/*" id="ex-photo" class="sr"></label>${d.photo ? '<button class="btn sm" data-act="ex-photo-clear">写真を外す</button>' : ''}</div>
       <p class="help" style="margin:0">写真がない種目は、YouTubeのサムネイルを自動で使います。</p></div>
-    <div class="modal-acts">${ex ? '<button class="btn danger left" data-act="ex-del">削除</button>' : ''}<button class="btn" data-act="modal-close">キャンセル</button><button class="btn pri" data-act="ex-save">保存</button></div>`);
+    </fieldset>
+    <div class="modal-acts">${ro ? '<button class="btn" data-act="modal-close">閉じる</button><button class="btn pri" data-act="ex-copy">コピーして自分用に</button>' : `${ex ? '<button class="btn danger left" data-act="ex-del">削除</button>' : ''}<button class="btn" data-act="modal-close">キャンセル</button><button class="btn pri" data-act="ex-save">保存</button>`}</div>`);
 }
 function readExForm() {
   const d = exDraft; const v = id => ($('#' + id) || {}).value ?? '';
@@ -1116,30 +1388,46 @@ function resizeImage(file, max = 640) {
 
 /* ================= TEMPLATES ================= */
 function viewTemplates() {
-  const list = S.templates.filter(t => (U.tplCat === 'all' || t.group === U.tplCat) && (!U.tplMine || (S.settings.staff && t.owner === S.settings.staff)));
+  const who = cloudOn() ? (U.tplWho || 'all') : 'all';
+  const list = S.templates.filter(t => (U.tplCat === 'all' || t.group === U.tplCat) && (who === 'all' || (who === 'mine' ? canEditTpl(t) : !canEditTpl(t))));
+  const row = t => {
+    const own = canEditTpl(t);
+    const who_ = ownerLabel(t);
+    return `
+      <div class="prow" style="grid-template-columns:minmax(0,1fr) auto">
+        <div style="min-width:0"><div class="ttl">${esc(t.name)}</div><div class="meta"><span class="tag">${TPL_GROUPS[t.group] || ''}</span>${cloudOn() ? (own ? '<span class="tag own">自分</span>' : '') + (t.visibility === 'private' ? '<span class="tag priv">非公開</span>' : '') : ''}${t.items.length}種目${who_ && who_ !== '自分' ? ` · ${esc(who_)}` : ''} · ${t.items.slice(0, 4).map(i => esc(i.name)).join(' / ')}${t.items.length > 4 ? ' …' : ''}</div></div>
+        <div class="acts">${own
+          ? `<button class="btn sm strong" data-act="tpl-edit" data-id="${t.id}">編集</button>${cloudOn() ? `<select class="field vis-sel" data-vis="${t.id}" aria-label="公開範囲"><option value="team" ${t.visibility !== 'private' ? 'selected' : ''}>チーム公開</option><option value="private" ${t.visibility === 'private' ? 'selected' : ''}>自分だけ</option></select>` : ''}<button class="btn sm" data-act="tpl-dup" data-id="${t.id}">複製</button><button class="btn sm danger" data-act="tpl-del" data-id="${t.id}">削除</button>`
+          : `<button class="btn sm strong" data-act="tpl-view" data-id="${t.id}">中身を見る</button><button class="btn sm" data-act="tpl-dup" data-id="${t.id}">コピーして自分用に</button>${canDelTpl(t) ? `<button class="btn sm danger" data-act="tpl-del" data-id="${t.id}">削除</button>` : ''}`}</div>
+      </div>`;
+  };
   return `
-  <header class="topbar gut"><button class="back" data-act="home">‹ HOME</button><span class="spacer"></span><button class="btn pri" data-act="tpl-new">+ 新しいテンプレート</button></header>
+  <header class="topbar gut"><button class="back" data-act="home">‹ HOME</button><span class="spacer"></span>${accountHTML()}<button class="btn pri" data-act="tpl-new">+ 新しいテンプレート</button></header>
   <main class="page gut">
     <h1 class="disp"><small>セットメニュー · ${S.templates.length}件</small>TEMPLATES</h1>
-    <div class="toolrow"><div class="lib-chips">${[['all', 'すべて'], ...Object.entries(TPL_GROUPS)].map(([k, l]) => `<button class="chip ${U.tplCat === k ? 'on' : ''}" data-act="tpl-cat" data-k="${k}">${l}</button>`).join('')}</div>
-      ${S.settings.staff ? `<label class="chk"><input type="checkbox" data-act="tpl-mine" ${U.tplMine ? 'checked' : ''}>自分（${esc(S.settings.staff)}）のテンプレだけ</label>` : ''}</div>
-    <p class="help" style="margin:0">プラン作成中に「テンプレ保存」を押すと、今のメニューをテンプレートとして保存できます。</p>
-    <div class="plist">${list.map(t => `
-      <div class="prow" style="grid-template-columns:minmax(0,1fr) auto">
-        <div style="min-width:0"><div class="ttl">${esc(t.name)}</div><div class="meta"><span class="tag">${TPL_GROUPS[t.group] || ''}</span>${t.items.length}種目${t.owner ? ` · ${esc(t.owner)}` : ''} · ${t.items.slice(0, 4).map(i => esc(i.name)).join(' / ')}${t.items.length > 4 ? ' …' : ''}</div></div>
-        <div class="acts"><button class="btn sm strong" data-act="tpl-edit" data-id="${t.id}">編集</button><button class="btn sm" data-act="tpl-dup" data-id="${t.id}">複製</button><button class="btn sm danger" data-act="tpl-del" data-id="${t.id}">削除</button></div>
-      </div>`).join('') || '<div class="empty">テンプレートがありません</div>'}</div>
+    ${cloudOn() ? `<div class="seg" role="group" aria-label="作成者" style="align-self:flex-start">${[['all', 'すべて'], ['mine', '自分'], ['team', 'チームの他の人']].map(([k, l]) => `<button class="${who === k ? 'on' : ''}" data-act="tpl-who" data-k="${k}">${l}</button>`).join('')}</div>` : ''}
+    <div class="toolrow"><div class="lib-chips">${[['all', 'すべて'], ...Object.entries(TPL_GROUPS)].map(([k, l]) => `<button class="chip ${U.tplCat === k ? 'on' : ''}" data-act="tpl-cat" data-k="${k}">${l}</button>`).join('')}</div></div>
+    <p class="help" style="margin:0">${cloudOn() ? '新しく作ったテンプレートは「チーム公開」になります。試作中のものは「自分だけ」にすると、他の人には見えません。他の人のテンプレートは、使う・コピーすることはできますが、上書きはできません。' : 'プラン作成中に「テンプレ保存」を押すと、今のメニューをテンプレートとして保存できます。'}</p>
+    <div class="plist">${list.map(row).join('') || '<div class="empty">テンプレートがありません</div>'}</div>
   </main>`;
+}
+function openTplView(t) {
+  openModal(`<h3>TEMPLATE<small>${esc(ownerLabel(t) || '')}${t.visibility === 'private' ? ' · 非公開' : ''}</small></h3>
+    <p style="margin:0;font-weight:900;font-size:16px">${esc(t.name)}</p>
+    <div class="plist">${t.items.map((it, i) => `<div class="prow" style="grid-template-columns:40px minmax(0,1fr)"><div class="ini" style="font-size:22px">${two(i + 1)}</div><div style="min-width:0"><div class="ttl">${esc(it.name)}</div><div class="meta num">${esc(shortSummary(it))} · ${esc(loadText(it))}${it.side ? ' · 左右' : ''}${it.point ? ` · ${esc(it.point)}` : ''}</div></div></div>`).join('') || '<div class="empty">種目がありません</div>'}</div>
+    <div class="modal-acts"><button class="btn" data-act="modal-close">閉じる</button><button class="btn pri" data-act="tpl-dup" data-id="${t.id}">コピーして自分用に</button></div>`);
 }
 
 /* ================= SETTINGS ================= */
 function viewSettings() {
   return `
-  <header class="topbar gut"><button class="back" data-act="home">‹ HOME</button><span class="spacer"></span>${swatchesHTML()}</header>
+  <header class="topbar gut"><button class="back" data-act="home">‹ HOME</button><span class="spacer"></span>${swatchesHTML()}${accountHTML()}</header>
   <main class="page gut">
     <h1 class="disp"><small>設定・データ</small>SETTINGS</h1>
+    ${C.state === 'off' ? '' : `<section class="card"><h2>ACCOUNT<small>チーム共有</small></h2>${cloudOn() ? `<p style="margin:0">${esc(C.user.email)} でログイン中（${C.isAdmin ? '管理者' : 'スタッフ'}）</p><div><button class="btn sm" data-act="logout">ログアウト</button></div>` : `<p class="help" style="margin:0">Googleアカウントでログインすると、テンプレートと種目をチームで共有し、自分のスマホとPCで同期できます。ログインできるのは、管理者が登録したメンバーだけです。</p><div><button class="btn strong" data-act="login" ${C.state === 'loading' || C.state === 'checking' ? 'disabled' : ''}>Googleでログイン</button></div>${C.state === 'error' ? '<p class="help" style="margin:0;color:var(--warn)">クラウドに接続できません。通信を確認して、ページを読み込み直してください。</p>' : ''}`}</section>`}
     <section class="card"><h2>STAFF<small>スタッフ名</small></h2>
-      <label class="flab"><span>あなたの名前（テンプレートの作成者として表示）</span><input class="field" data-sf="staff" value="${esc(S.settings.staff)}" placeholder="例 山根"></label></section>
+      ${cloudOn() ? `<label class="flab"><span>あなたの名前（テンプレートの作成者として、チームに表示）</span><input class="field" data-myname="1" value="${esc(myName())}" placeholder="例 山根"></label>` : `<label class="flab"><span>あなたの名前（テンプレートの作成者として表示）</span><input class="field" data-sf="staff" value="${esc(S.settings.staff)}" placeholder="例 山根"></label>`}</section>
+    ${membersCardHTML()}
     <section class="card"><h2>HEADER<small>所属・ロゴ（印刷とスマホ表示に入ります）</small></h2>
       ${S.headers.map(h => `
         <div class="hdrrow" data-hid="${h.id}">
@@ -1158,7 +1446,7 @@ function viewSettings() {
     <section class="card"><h2>DATA<small>共有・バックアップ</small></h2>
       <div class="toolrow"><button class="btn strong" data-act="export-share">ライブラリとテンプレを書き出す（スタッフ共有用）</button><button class="btn" data-act="export-all">全データを書き出す（バックアップ）</button></div>
       <div class="toolrow"><label class="btn">ファイルを読み込む<input type="file" accept="application/json,.json" class="sr" data-act-file="import"></label><button class="btn" data-act="import-paste">貼り付けて読み込む</button></div>
-      <p class="help" style="margin:0">データはこの端末のブラウザの中だけに保存されています。機種変更やブラウザのデータ削除に備えて、ときどきバックアップしてください。読み込むと、同じ種目・テンプレートは上書きされ、新しいものは追加されます。</p></section>
+      <p class="help" style="margin:0">${cloudOn() ? 'テンプレートと種目はクラウドに保存されています。プランはこの端末のブラウザの中だけにあるので、機種変更やブラウザのデータ削除に備えて、ときどきバックアップしてください。' : 'データはこの端末のブラウザの中だけに保存されています。機種変更やブラウザのデータ削除に備えて、ときどきバックアップしてください。'}読み込むと、同じ種目・テンプレートは上書きされ、新しいものは追加されます。</p></section>
   </main>`;
 }
 
@@ -1167,12 +1455,12 @@ function afterRender() {
   if ((U.view === 'edit' || U.view === 'tpl-edit') && window.Sortable) {
     const pl = $('#planList');
     if (pl) sortables.push(Sortable.create(pl, {
-      group: { name: 'menu', pull: false, put: true }, handle: '.drag', draggable: '.item', animation: 150, ghostClass: 'ghost', delay: 180, delayOnTouchOnly: true, filter: '.dropzone',
+      group: { name: 'menu', pull: false, put: true }, handle: '.drag', draggable: '.item', animation: 150, ghostClass: 'ghost', delay: 180, delayOnTouchOnly: true, filter: '.dropzone', onStart() { C.dragging = true; }, onEnd() { C.dragging = false; },
       onUpdate(e) { const arr = targetItems(); const [m] = arr.splice(e.oldDraggableIndex, 1); arr.splice(e.newDraggableIndex, 0, m); touchTarget(); render(); },
       onAdd(e) { const el = e.item; const exId = el.dataset.ex, tId = el.dataset.tpl; let idx = 0; let n = el.previousElementSibling; while (n) { if (n.classList.contains('item')) idx++; n = n.previousElementSibling; } el.remove(); insertAt(idx, exId, tId); }
     }));
     const ll = $('#libList');
-    if (ll) sortables.push(Sortable.create(ll, { group: { name: 'menu', pull: 'clone', put: false }, sort: false, draggable: '.lrow', handle: window.matchMedia('(max-width: 900px)').matches ? '.grip' : undefined, animation: 150, ghostClass: 'ghost', filter: 'button', preventOnFilter: false, delay: 150, delayOnTouchOnly: true }));
+    if (ll) sortables.push(Sortable.create(ll, { group: { name: 'menu', pull: 'clone', put: false }, sort: false, draggable: '.lrow', handle: window.matchMedia('(max-width: 900px)').matches ? '.grip' : undefined, animation: 150, ghostClass: 'ghost', filter: 'button', onStart() { C.dragging = true; }, onEnd() { C.dragging = false; if (C.pendingRender) setTimeout(scheduleRender, 50); }, preventOnFilter: false, delay: 150, delayOnTouchOnly: true }));
   }
   if (U.view === 'preview') {
     const p = curPlan();
@@ -1216,17 +1504,40 @@ async function printPlan() {
 function mergeImport(data) {
   if (!data || typeof data !== 'object') throw new Error('bad');
   let n = { ex: 0, tpl: 0, hdr: 0, plan: 0 };
+  if (cloudOn()) {
+    const fix = (arr, cur, canEdit) => (arr || []).forEach(it => { if (!it || !it.id) return; const ex = cur.find(x => x.id === it.id); if (ex && !canEdit(ex)) it.id = uid(); const isNew = !cur.some(x => x.id === it.id); if (isNew) { delete it.owner; delete it.ownerEmail; } stamp(it, isNew); if (it.photo) { S.photos[it.id] = it.photo; delete it.photo; } });
+    fix(data.exercises, S.exercises, canEditEx); fix(data.templates, S.templates, canEditTpl);
+    (data.templates || []).forEach(t => { if (t && !t.visibility) t.visibility = 'team'; });
+  }
   const up = (arr, items, k) => (items || []).forEach(it => { if (!it || !it.id) return; const i = arr.findIndex(x => x.id === it.id); if (i >= 0) arr[i] = it; else arr.push(it); n[k]++; });
   up(S.exercises, data.exercises, 'ex'); up(S.templates, data.templates, 'tpl'); up(S.headers, data.headers, 'hdr'); up(S.plans, data.plans, 'plan');
   if (!n.ex && !n.tpl && !n.hdr && !n.plan) throw new Error('empty');
-  saveNow(); render();
+  saveNow();
+  if (cloudOn()) { (data.exercises || []).forEach(e => e && e.id && syncEx(exById(e.id))); (data.templates || []).forEach(t => t && t.id && syncTpl(tplById(t.id), 0)); if ((data.headers || []).length) syncUser(); }
+  render();
   toast(`読み込みました（種目${n.ex}・テンプレ${n.tpl}・ヘッダー${n.hdr}${n.plan ? `・プラン${n.plan}` : ''}）`);
 }
 
 const ACTIONS = {
   'home'() { if (U.view === 'edit') leaveEditorCleanup(); go('home'); },
   'nav'(el) { if (U.view === 'edit') leaveEditorCleanup(); go(el.dataset.v); },
-  'accent'(el) { S.settings.accent = el.dataset.k; saveNow(); U.keepScroll = true; render(); },
+  'accent'(el) { S.settings.accent = el.dataset.k; saveNow(); syncUser(); U.keepScroll = true; render(); },
+  'login'() { if (!C.api) { toast('クラウドに接続できていません。通信を確認して、ページを読み込み直してください'); return; } C.api.signIn().catch(e => { const c = (e && e.code) || ''; if (/popup-closed|cancelled-popup/.test(c)) return; toast(/unauthorized-domain/.test(c) ? 'このページのアドレスがFirebaseで許可されていません（承認済みドメインの設定を確認してください）' : `ログインできませんでした（${c || '不明なエラー'}）`); }); },
+  'logout'() { closeModal(); C.api && C.api.signOut(); },
+  'account'() { openModal(`<h3>ACCOUNT<small>${C.isAdmin ? '管理者' : 'スタッフ'}</small></h3><p style="margin:0;line-height:1.8"><b>${esc(myName())}</b><br><span class="mute">${esc(C.user.email)}</span></p><p class="help" style="margin:0">テンプレートと種目はクラウドで同期されます。プランはこの端末だけに保存されます。</p><div class="modal-acts"><button class="btn" data-act="modal-close">閉じる</button><button class="btn" data-act="nav" data-v="settings">設定</button><button class="btn danger" data-act="logout">ログアウト</button></div>`); },
+  'migrate'() { runMigration(); },
+  'migrate-skip'() { markBackupDone(); C.migrateOffer = false; render(); },
+  'mem-add'() { const email = ($('#mem-email').value || '').trim().toLowerCase(); const name = ($('#mem-name').value || '').trim();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast('メールアドレスを確認してください'); $('#mem-email').focus(); return; }
+    if (C.members.some(m => m.email === email)) { toast('すでに登録されています'); return; }
+    C.api.setMember(email, { name: name || email.split('@')[0], role: 'staff', added: Date.now() }).then(() => toast(`${name || email} を追加しました`)).catch(e => cloudErr(e, 'メンバー追加')); },
+  'mem-role'(el) { const email = el.closest('[data-email]').dataset.email; const m = C.members.find(x => x.email === email); if (!m) return; const to = m.role === 'admin' ? 'staff' : 'admin';
+    confirmBox(`${m.name || email} を${to === 'admin' ? '管理者' : 'スタッフ'}にします。${to === 'admin' ? '管理者はメンバーの追加・削除と、全員の種目の編集ができます。' : ''}`, '変更する', () => { C.api.setMember(email, { role: to }).catch(e => cloudErr(e, '権限の変更')); }); },
+  'mem-del'(el) { const email = el.closest('[data-email]').dataset.email; const m = C.members.find(x => x.email === email) || {};
+    confirmBox(`${m.name || email} をメンバーから外します。この人はログインできなくなります（作ったテンプレートと種目は残ります）。`, '外す', () => { C.api.deleteMember(email).then(() => toast('外しました')).catch(e => cloudErr(e, 'メンバー削除')); }); },
+  'tpl-who'(el) { U.tplWho = el.dataset.k; render(); },
+  'tpl-view'(el) { const t = tplById(el.dataset.id); if (t) openTplView(t); },
+  'ex-copy'() { const c = clone(exDraft); delete c.owner; delete c.ownerEmail; delete c.ownerName; delete c.photo; c.id = uid(); c.name += '（コピー）'; stamp(c, true); S.exercises.push(c); saveNow(); syncEx(c); closeModal(); render(); openExModal(c); toast('コピーしました。自由に編集できます'); },
   'hide-notice'() { S.settings.seedNotice = false; save(); render(); },
   'new-plan'(el) { const p = newPlan(el.dataset.type === 'weekly' ? 'weekly' : 'fixed'); S.plans.push(p); U.sheet = false; U.libTab = 'tpl'; openPlan(p.id); if (window.matchMedia('(max-width: 900px)').matches) { U.sheet = true; render(); } },
   'open-plan'(el) { openPlan(el.dataset.id); },
@@ -1255,7 +1566,7 @@ const ACTIONS = {
       <label class="flab"><span>NAME テンプレート名</span><input class="field" id="st-name" placeholder="例 足関節捻挫 フェーズ2（競技復帰前）" autofocus></label>
       <label class="flab"><span>GROUP 分類</span><select class="field" id="st-group">${Object.entries(TPL_GROUPS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
       <div class="modal-acts"><button class="btn" data-act="modal-close">キャンセル</button><button class="btn pri" data-act="modal-ok">保存</button></div>`,
-      { ok: () => { const name = $('#st-name').value.trim(); if (!name) { $('#st-name').focus(); return; } S.templates.push({ id: uid(), name, group: $('#st-group').value, owner: S.settings.staff || '', items: items.map(i => Object.assign(clone(i), { uid: uid() })) }); saveNow(); closeModal(); toast('テンプレートに保存しました'); render(); } }); },
+      { ok: () => { const name = $('#st-name').value.trim(); if (!name) { $('#st-name').focus(); return; } const t = stamp({ id: uid(), name, group: $('#st-group').value, visibility: 'team', items: items.map(i => Object.assign(clone(i), { uid: uid() })) }, true); S.templates.push(t); saveNow(); syncTpl(t, 0); closeModal(); toast(cloudOn() ? 'テンプレートに保存しました（チーム公開）' : 'テンプレートに保存しました'); render(); } }); },
   'preview'() { const p = curPlan(); if (!hasContent(p)) { toast('種目を1つ以上入れてください'); return; } U.pvDay = null; go('preview'); },
   'back-edit'() { go('edit'); },
   'pv-tab'(el) { U.pvTab = el.dataset.k; render(); },
@@ -1268,22 +1579,24 @@ const ACTIONS = {
   'ex-edit'(el) { openExModal(exById(el.dataset.id)); },
   'ex-photo-clear'() { readExForm(); exDraft.photo = ''; const prev = $('#ex-photo-prev'); if (prev) prev.innerHTML = 'なし'; el_hide('[data-act="ex-photo-clear"]'); },
   'ex-save'() { const d = readExForm(); if (!d.name) { toast('種目名を入れてください'); $('#ex-name').focus(); return; }
-    if (d.id) { const i = S.exercises.findIndex(e => e.id === d.id); S.exercises[i] = d; } else { d.id = uid(); S.exercises.push(d); }
-    saveNow(); closeModal(); render(); toast('保存しました'); },
-  'ex-del'() { const d = exDraft; confirmBox(`「${d.name}」をライブラリから削除します。作成済みのプランやテンプレートの中身は残ります。`, '削除する', () => { S.exercises = S.exercises.filter(e => e.id !== d.id); saveNow(); render(); toast('削除しました'); }); },
+    const photo = d.photo; delete d.photo;
+    if (d.id) { const i = S.exercises.findIndex(e => e.id === d.id); if (i >= 0) S.exercises[i] = d; else S.exercises.push(d); } else { d.id = uid(); stamp(d, true); S.exercises.push(d); }
+    if (photo) S.photos[d.id] = photo; else delete S.photos[d.id];
+    saveNow(); syncEx(d); closeModal(); render(); toast('保存しました'); },
+  'ex-del'() { const d = exDraft; if (!canEditEx(d)) return; confirmBox(`「${d.name}」をライブラリから削除します。${cloudOn() ? 'チーム全員のライブラリから消えます。' : ''}作成済みのプランやテンプレートの中身は残ります。`, '削除する', () => { S.exercises = S.exercises.filter(e => e.id !== d.id); delete S.photos[d.id]; saveNow(); cloudDel('exercises', d.id); render(); toast('削除しました'); }); },
   'tpl-cat'(el) { U.tplCat = el.dataset.k; render(); },
-  'tpl-new'() { const t = { id: uid(), name: '新しいテンプレート', group: 'phase', owner: S.settings.staff || '', items: [] }; S.templates.push(t); save(); U.tplId = t.id; U.libTab = 'ex'; U.libCat = 'all'; go('tpl-edit'); },
+  'tpl-new'() { const t = stamp({ id: uid(), name: '新しいテンプレート', group: 'phase', visibility: 'team', items: [] }, true); S.templates.push(t); save(); syncTpl(t, 0); U.tplId = t.id; U.libTab = 'ex'; U.libCat = 'all'; go('tpl-edit'); },
   'lib-ex-edit'(el) { openExModal(exById(el.dataset.id)); },
-  'lib-tpl-edit'(el) { U.tplReturn = U.planId; U.tplId = el.dataset.id; U.libTab = 'ex'; U.libCat = 'all'; U.libQ = ''; go('tpl-edit'); },
+  'lib-tpl-edit'(el) { if (!canEditTpl(tplById(el.dataset.id))) return; U.tplReturn = U.planId; U.tplId = el.dataset.id; U.libTab = 'ex'; U.libCat = 'all'; U.libQ = ''; go('tpl-edit'); },
   'tpl-done'() { const r = U.tplReturn; U.tplReturn = null; if (r && planById(r)) { U.planId = r; U.libTab = 'tpl'; U.libCat = 'all'; go('edit'); } else go('templates'); },
-  'tpl-edit'(el) { U.tplReturn = null; U.tplId = el.dataset.id; U.libTab = 'ex'; U.libCat = 'all'; go('tpl-edit'); },
-  'tpl-dup'(el) { const t = clone(tplById(el.dataset.id)); t.id = uid(); t.name += '（コピー）'; t.owner = S.settings.staff || t.owner; t.items.forEach(i => i.uid = uid()); S.templates.push(t); saveNow(); render(); toast('複製しました'); },
-  'tpl-del'(el) { const t = tplById(el.dataset.id); confirmBox(`テンプレート「${t.name}」を削除します。`, '削除する', () => { S.templates = S.templates.filter(x => x.id !== t.id); saveNow(); render(); toast('削除しました'); }); },
-  'hdr-add'() { const h = { id: uid(), label: `パターン${S.headers.length + 1}`, org: '[所属名]', logo: '' }; S.headers.push(h); saveNow(); render(); },
-  'hdr-del'(el) { const id = el.closest('[data-hid]').dataset.hid; confirmBox('このヘッダーを削除します。', '削除する', () => { S.headers = S.headers.filter(h => h.id !== id); if (S.settings.headerId === id) S.settings.headerId = S.headers[0].id; saveNow(); render(); }); },
-  'hdr-default'(el) { S.settings.headerId = el.closest('[data-hid]').dataset.hid; saveNow(); render(); },
-  'hdr-logo-clear'(el) { const h = hdrById(el.closest('[data-hid]').dataset.hid); h.logo = ''; saveNow(); render(); },
-  'export-share'() { const d = { kind: 'rehab-menu-share', v: 1, exported: today(), by: S.settings.staff, exercises: S.exercises, templates: S.templates, headers: S.headers }; downloadFile(`rehab-menu-library-${today()}.json`, JSON.stringify(d)); },
+  'tpl-edit'(el) { if (!canEditTpl(tplById(el.dataset.id))) return; U.tplReturn = null; U.tplId = el.dataset.id; U.libTab = 'ex'; U.libCat = 'all'; go('tpl-edit'); },
+  'tpl-dup'(el) { const src = tplById(el.dataset.id); if (!src) return; const t = clone(src); delete t.owner; delete t.ownerEmail; delete t.ownerName; t.id = uid(); t.name += '（コピー）'; t.visibility = cloudOn() ? 'private' : 'team'; t.items.forEach(i => i.uid = uid()); stamp(t, true); S.templates.push(t); saveNow(); syncTpl(t, 0); closeModal(); render(); toast(cloudOn() ? 'コピーを「自分だけ」で作りました。公開範囲はあとで変えられます' : '複製しました'); },
+  'tpl-del'(el) { const t = tplById(el.dataset.id); if (!canDelTpl(t)) return; confirmBox(`テンプレート「${t.name}」を削除します。${cloudOn() && t.visibility !== 'private' ? 'チームの全員から見えなくなります。' : ''}`, '削除する', () => { S.templates = S.templates.filter(x => x.id !== t.id); saveNow(); cloudDel('templates', t.id); render(); toast('削除しました'); }); },
+  'hdr-add'() { const h = { id: uid(), label: `パターン${S.headers.length + 1}`, org: '[所属名]', logo: '' }; S.headers.push(h); saveNow(); syncUser(); render(); },
+  'hdr-del'(el) { const id = el.closest('[data-hid]').dataset.hid; confirmBox('このヘッダーを削除します。', '削除する', () => { S.headers = S.headers.filter(h => h.id !== id); if (S.settings.headerId === id) S.settings.headerId = S.headers[0].id; saveNow(); syncUser(); render(); }); },
+  'hdr-default'(el) { S.settings.headerId = el.closest('[data-hid]').dataset.hid; saveNow(); syncUser(); render(); },
+  'hdr-logo-clear'(el) { const h = hdrById(el.closest('[data-hid]').dataset.hid); h.logo = ''; saveNow(); syncUser(); render(); },
+  'export-share'() { const d = { kind: 'rehab-menu-share', v: 1, exported: today(), by: myName(), exercises: S.exercises, templates: S.templates, headers: S.headers }; downloadFile(`rehab-menu-library-${today()}.json`, JSON.stringify(d)); },
   'export-all'() { const d = Object.assign({ kind: 'rehab-menu-backup', exported: today() }, S); downloadFile(`rehab-menu-backup-${today()}.json`, JSON.stringify(d)); },
   'import-paste'() { openModal(`<h3>IMPORT<small>書き出した内容を貼り付け</small></h3><textarea class="field" id="imp-text" rows="8" placeholder="{ ... }"></textarea><div class="modal-acts"><button class="btn" data-act="modal-close">キャンセル</button><button class="btn pri" data-act="modal-ok">読み込む</button></div>`, { ok: () => { try { mergeImport(JSON.parse($('#imp-text').value)); closeModal(); } catch (e) { toast('読み込めませんでした。書き出した内容をそのまま貼り付けてください'); } } }); },
   'modal-close'() { closeModal(); },
@@ -1306,8 +1619,9 @@ document.addEventListener('input', e => {
   if (el.dataset.f && el.type !== 'checkbox' && el.tagName !== 'SELECT') { const arr = targetItems(); const it = arr && arr.find(x => x.uid === el.closest('[data-uid]').dataset.uid); if (it) { it[el.dataset.f] = el.value; touchTarget(); } return; }
   if (el.dataset.pf && el.tagName !== 'SELECT' && el.type !== 'date') { const p = curPlan(); p[el.dataset.pf] = el.value; touch(p); return; }
   if (el.dataset.bf) { const p = curPlan(); p.blocks[U.block][el.dataset.bf] = el.value; touch(p); const tab = $$('.btab .bn')[U.block]; if (tab) tab.firstChild.textContent = el.value; return; }
-  if (el.dataset.tf && el.tagName !== 'SELECT') { curTpl()[el.dataset.tf] = el.value; save(); return; }
-  if (el.dataset.hf) { const h = hdrById(el.closest('[data-hid]').dataset.hid); h[el.dataset.hf] = el.value; save(); return; }
+  if (el.dataset.tf && el.tagName !== 'SELECT') { curTpl()[el.dataset.tf] = el.value; save(); syncTpl(curTpl()); return; }
+  if (el.dataset.hf) { const h = hdrById(el.closest('[data-hid]').dataset.hid); h[el.dataset.hf] = el.value; save(); syncUser(); return; }
+  if (el.dataset.myname) { syncMyName(el.value); return; }
   if (el.dataset.sf && el.type !== 'checkbox') { S.settings[el.dataset.sf] = el.value; save(); return; }
 });
 document.addEventListener('change', async e => {
@@ -1316,11 +1630,11 @@ document.addEventListener('change', async e => {
   if (el.dataset.pf && (el.tagName === 'SELECT' || el.type === 'date')) { const p = curPlan(); if (el.type === 'date' && !isDate(el.value)) return; p[el.dataset.pf] = el.value;
     if (el.dataset.pf === 'start' && isDate(p.next) && diffDays(p.start, p.next) < 1) p.next = addDays(p.start, 1);
     touch(p); render(); return; }
-  if (el.dataset.tf && el.tagName === 'SELECT') { curTpl()[el.dataset.tf] = el.value; save(); return; }
+  if (el.dataset.tf && el.tagName === 'SELECT') { curTpl()[el.dataset.tf] = el.value; save(); syncTpl(curTpl(), 0); return; }
+  if (el.dataset.vis) { const t = tplById(el.dataset.vis); if (t && canEditTpl(t)) { t.visibility = el.value; saveNow(); syncTpl(t, 0); toast(el.value === 'private' ? '「自分だけ」にしました' : 'チームに公開しました'); render(); } return; }
   if (el.dataset.sf && el.type === 'checkbox') { S.settings[el.dataset.sf] = el.checked; save(); return; }
-  if (el.dataset.act === 'tpl-mine') { U.tplMine = el.checked; render(); return; }
   if (el.id === 'ex-photo' && el.files[0]) { try { readExForm(); exDraft.photo = await resizeImage(el.files[0]); const prev = $('#ex-photo-prev'); if (prev) prev.innerHTML = `<img src="${exDraft.photo}" alt="" style="width:100%;height:100%;object-fit:cover">`; } catch (er) { toast('画像を読み込めませんでした'); } return; }
-  if (el.dataset.actFile === 'logo' && el.files[0]) { try { const h = hdrById(el.closest('[data-hid]').dataset.hid); h.logo = await resizeImage(el.files[0], 360); saveNow(); render(); } catch (er) { toast('画像を読み込めませんでした'); } return; }
+  if (el.dataset.actFile === 'logo' && el.files[0]) { try { const h = hdrById(el.closest('[data-hid]').dataset.hid); h.logo = await resizeImage(el.files[0], 360); saveNow(); syncUser(); render(); } catch (er) { toast('画像を読み込めませんでした'); } return; }
   if (el.dataset.actFile === 'import' && el.files[0]) { try { mergeImport(JSON.parse(await el.files[0].text())); } catch (er) { toast('読み込めませんでした。書き出したファイルを選んでください'); } el.value = ''; return; }
 });
 document.addEventListener('error', e => { if (e.target && e.target.tagName === 'IMG') { e.target.classList.add('broken'); } }, true);
@@ -1338,6 +1652,7 @@ async function boot() {
     return;
   }
   render();
+  initCloud();
 }
 window.addEventListener('hashchange', () => { if (location.hash.startsWith('#p=') || V) location.reload(); });
 boot();
